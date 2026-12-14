@@ -21,7 +21,9 @@ from .config import settings
 # v4: watch_findings gained a `url` column (clickable citations for PubMed/GWAS findings).
 # v5: personality_pgi table (Big Five PGIs — its own spot, separate from pgs_scores).
 # v6: associations gained risk_af / carrier_freq / af_source (rarity ranking of carried GWAS hits).
-SCHEMA_VERSION = 6
+# v7: watch_findings gained `n` (items a rolled-up changelog line stands for); association_first_seen
+#     (when each carried GWAS association first appeared); watch_findings_raw (pre-rollup archive).
+SCHEMA_VERSION = 7
 
 
 @contextmanager

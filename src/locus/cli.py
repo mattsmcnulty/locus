@@ -331,6 +331,17 @@ def refresh(
     _refresh.run(sources=sources, dry_run=dry_run, force=force)
 
 
+@app.command(name="changelog-rebuild")
+def changelog_rebuild(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report the before/after counts; write nothing."),
+) -> None:
+    """Re-derive the stored "what's new" changelog under the current roll-up rules. The original rows
+    are kept in `watch_findings_raw`, so nothing is lost. One-off after upgrading; safe to re-run."""
+    from . import refresh as _refresh
+
+    _refresh.rebuild_changelog(dry_run=dry_run)
+
+
 @app.command(name="gene-disease")
 def gene_disease(gene: str = typer.Argument(..., help="A gene symbol, e.g. BRCA2.")) -> None:
     """Show ClinGen's curated gene-disease validity for a gene (Definitive → Refuted)."""

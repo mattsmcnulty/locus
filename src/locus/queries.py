@@ -527,9 +527,11 @@ def big_five() -> BigFiveReport:
 
 
 class WatchFinding(BaseModel):
-    ts: str = Field(description="When this finding was recorded (ISO8601)")
-    source: str
-    kind: str = Field(description="newly_pathogenic | reclassified | withdrawn | depathogenized | release")
+    ts: str = Field(description="The refresh run that recorded this (ISO8601) — every line of one run shares it")
+    source: str = Field(description="clinvar | clingen | cpic | gwas | litvar | pubmed | pgs_catalog")
+    kind: str = Field(description="e.g. newly_pathogenic | depathogenized | reclassified | withdrawn | "
+                                  "new_gene_disease | guideline_changed | new_associations (rolled up per paper) | "
+                                  "benign_relabels (rolled up) | new_study | new_studies | release")
     tier: str = Field(description="strong | moderate | weak | info — confidence/actionability")
     title: str
     detail: str | None = None
@@ -541,58 +543,154 @@ class WatchFinding(BaseModel):
     new_value: str | None = Field(default=None, description="New classification/value")
     release: str | None = None
     url: str | None = Field(default=None, description="Citation / source link (e.g. PubMed, GWAS Catalog)")
+    n: int = Field(default=1, description="How many underlying items this line stands for (>1 = a roll-up)")
+
+
+class ChangelogRun(BaseModel):
+    ts: str
+    lines: int
+    items: int = Field(description="Underlying findings those lines stand for")
+    strong: int = 0
+    moderate: int = 0
+    weak: int = 0
+    info: int = 0
+
+
+class ChangelogGroup(BaseModel):
+    source: str
+    kind: str
+    tier: str
+    lines: int
+    items: int
 
 
 class WhatsNew(BaseModel):
-    total: int
+    total: int = Field(description="Changelog lines matching the scope and filters (NOT just those returned)")
+    items: int = Field(default=0, description="Underlying findings those lines stand for")
+    scope: str = Field(default="", description="Which part of the changelog this answer covers")
     since: str | None = None
+    run: str | None = None
     counts_by_tier: dict[str, int]
+    groups: list[ChangelogGroup] = Field(
+        default_factory=list, description="Everything in scope by source/kind — complete even when findings is a page")
+    runs: list[ChangelogRun] = Field(
+        default_factory=list, description="Recent refresh runs, newest first, with per-tier line counts")
+    limit: int = 0
+    offset: int = 0
+    returned: int = 0
+    truncated: bool = Field(default=False, description="True when more lines match than were returned")
+    next_offset: int | None = Field(default=None, description="Pass as `offset` to get the next page")
+    showing: str = Field(default="", description="Plain statement of how much of the match was returned")
     findings: list[WatchFinding]
     note: str = (
         "Deterministic changelog from `locus refresh`. 'strong' = high-confidence ClinVar "
-        "reanalysis (multi-submitter/expert-panel); always confirm health-relevant hits clinically."
+        "reanalysis (multi-submitter/expert-panel); always confirm health-relevant hits clinically. "
+        "Lines with n>1 are roll-ups (GWAS per paper, benign ClinVar relabels, papers per gene). "
+        "GWAS lines are WEAK single hits with tiny effects — never sum them; per-variant rows are in "
+        "gwas_associations(new_since=<date>)."
     )
 
 
 _WATCH_COLS = ("ts", "source", "kind", "tier", "chrom", "pos", "rsid", "gene",
-               "title", "detail", "old_value", "new_value", "release", "url")
+               "title", "detail", "old_value", "new_value", "release", "url", "n")
+_TIER_RANK = "CASE tier WHEN 'strong' THEN 0 WHEN 'moderate' THEN 1 WHEN 'weak' THEN 2 ELSE 3 END"
+WHATS_NEW_ALL = "all"
 
 
-def whats_new(since: str | None = None, tier: str | None = None, limit: int = 200) -> WhatsNew:
+WHATS_NEW_LIMIT = 30   # a page of ~30 lines + the run list stays well under MCP's ~10k-token cap
+
+
+def whats_new(since: str | None = None, tier: str | None = None, limit: int = WHATS_NEW_LIMIT,
+              offset: int = 0, *, source: str | None = None, kind: str | None = None,
+              run: str | None = None, runs_limit: int = 12) -> WhatsNew:
     """Ranked 'what changed about your genome' findings written by `locus refresh`.
 
-    Optionally filter by `since` (ISO date/datetime) and/or `tier`. Ordered strongest-first.
+    Scope: by default the **latest refresh run** only. ``since`` (ISO date/datetime) widens it to
+    every run from then on; ``run`` picks one run by its timestamp (a date prefix works) or
+    ``"all"`` for the whole history. ``tier`` / ``source`` / ``kind`` filter within the scope.
+
+    Ordered strongest-first and paged with ``limit``/``offset`` — but the first page always holds
+    every strong and moderate line in scope, whatever the limit. ``total``, ``counts_by_tier`` and
+    ``groups`` describe the whole match, and ``truncated``/``showing`` say when ``findings`` is
+    only part of it, so a partial view is never mistaken for the full one.
     """
+    limit, offset = max(1, int(limit)), max(0, int(offset))
+    empty = WhatsNew(total=0, since=since, run=run, counts_by_tier={}, findings=[], limit=limit, offset=offset,
+                     scope="No changelog yet — `locus refresh` has not recorded anything.")
     with connect(read_only=True) as con:
         exists = con.execute(
             "SELECT count(*) FROM information_schema.tables WHERE table_name = 'watch_findings'"
         ).fetchone()[0]
         if not exists:
-            return WhatsNew(total=0, since=since, counts_by_tier={}, findings=[])
-        # `url` may be absent on a pre-v4 store we can't ALTER from a read-only connection.
+            return empty
+        # `url` / `n` may be absent on an older store we can't ALTER from a read-only connection.
         have = {c for (c,) in con.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_name = 'watch_findings'"
         ).fetchall()}
         cols = tuple(c for c in _WATCH_COLS if c in have)
+        n_expr = "coalesce(n, 1)" if "n" in have else "1"
+
+        run_rows = con.execute(
+            f"SELECT ts, count(*), sum({n_expr}), count(*) FILTER (WHERE tier = 'strong'), "
+            "count(*) FILTER (WHERE tier = 'moderate'), count(*) FILTER (WHERE tier = 'weak'), "
+            "count(*) FILTER (WHERE tier = 'info') FROM watch_findings GROUP BY ts ORDER BY ts DESC LIMIT ?",
+            [max(1, int(runs_limit))]).fetchall()
+        runs = [ChangelogRun(ts=r[0], lines=r[1], items=r[2], strong=r[3], moderate=r[4], weak=r[5], info=r[6])
+                for r in run_rows]
+        if not runs:
+            return empty
+
         where, params = ["TRUE"], []
-        if since:
+        if run and run.strip().lower() == WHATS_NEW_ALL:
+            scope = "The whole changelog (every refresh run)."
+        elif run:
+            where.append("ts LIKE ?")
+            params.append(run.strip() + "%")
+            scope = f"The refresh run(s) at {run.strip()}."
+        elif since:
             where.append("ts >= ?")
             params.append(since)
-        if tier:
-            where.append("tier = ?")
-            params.append(tier)
+            scope = f"Every refresh run since {since}."
+        else:
+            where.append("ts = ?")
+            params.append(runs[0].ts)
+            scope = (f"The latest refresh run only ({runs[0].ts}). Pass `since` or `run` "
+                     f"(a run timestamp, or 'all') for earlier runs — see `runs`.")
+        for col, val in (("tier", tier), ("source", source), ("kind", kind)):
+            if val:
+                where.append(f"{col} = ?")
+                params.append(val.strip().lower())
         clause = " AND ".join(where)
-        total = con.execute(f"SELECT count(*) FROM watch_findings WHERE {clause}", params).fetchone()[0]
-        counts = dict(con.execute(
-            f"SELECT tier, count(*) FROM watch_findings WHERE {clause} GROUP BY tier", params
-        ).fetchall())
-        rank = "CASE tier WHEN 'strong' THEN 0 WHEN 'moderate' THEN 1 WHEN 'weak' THEN 2 ELSE 3 END"
+
+        group_rows = con.execute(
+            f"SELECT source, kind, tier, count(*), sum({n_expr}) FROM watch_findings WHERE {clause} "
+            f"GROUP BY source, kind, tier ORDER BY {_TIER_RANK}, 5 DESC", params).fetchall()
+        groups = [ChangelogGroup(source=g[0], kind=g[1], tier=g[2], lines=g[3], items=g[4]) for g in group_rows]
+        total = sum(g.lines for g in groups)
+        counts: dict[str, int] = {}
+        for g in groups:
+            counts[g.tier] = counts.get(g.tier, 0) + g.lines
+        # The first page always carries everything strong/moderate, however small the limit.
+        eff = max(limit, counts.get("strong", 0) + counts.get("moderate", 0)) if offset == 0 else limit
+        order = f"{_TIER_RANK}, ts DESC" + (", n DESC" if "n" in have else "")
         rows = con.execute(
-            f"SELECT {', '.join(cols)} FROM watch_findings WHERE {clause} ORDER BY {rank}, ts DESC LIMIT ?",
-            [*params, limit],
+            f"SELECT {', '.join(cols)} FROM watch_findings WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, eff, offset],
         ).fetchall()
-    findings = [WatchFinding(**dict(zip(cols, r, strict=True))) for r in rows]
-    return WhatsNew(total=total, since=since, counts_by_tier=counts, findings=findings)
+    findings = []
+    for r in rows:
+        d = dict(zip(cols, r, strict=True))
+        d["n"] = d.get("n") or 1
+        findings.append(WatchFinding(**d))
+    end = offset + len(findings)
+    truncated = end < total
+    showing = (f"Lines {offset + 1}–{end} of {total}." if findings else f"0 of {total} lines.") + (
+        f" {total - end} more not shown — call again with offset={end}, or narrow with tier/source/kind."
+        if truncated else " That is everything in scope.")
+    return WhatsNew(total=total, items=sum(g.items for g in groups), scope=scope, since=since, run=run,
+                    counts_by_tier=counts, groups=groups, runs=runs, limit=eff, offset=offset,
+                    returned=len(findings), truncated=truncated, next_offset=end if truncated else None,
+                    showing=showing, findings=findings)
 
 
 class TraitResult(BaseModel):
@@ -674,13 +772,15 @@ DEFAULT_MAX_CARRIER_FREQ = 0.5
 
 def gwas_associations(trait: str | None = None, limit: int = 100, offset: int = 0, *,
                       sort: str = "rarity", max_carrier_freq: float | None = DEFAULT_MAX_CARRIER_FREQ,
-                      rsid: str | None = None) -> AssociationPage:
+                      rsid: str | None = None, new_since: str | None = None) -> AssociationPage:
     """GWAS Catalog risk alleles the genome carries, optionally filtered by trait substring.
 
     Default view: risk alleles carried by at most half of people of this genome's ancestry, rarest
     first. Nearly everyone carries about half of all common risk alleles, so the unfiltered list is
     close to "everything" — the rare ones are what's distinctive. ``max_carrier_freq=None`` (or 1)
-    shows all; ``sort="significance"`` restores p-value order.
+    shows all; ``sort="significance"`` restores p-value order. ``new_since`` (ISO date) keeps only
+    associations first seen by a refresh on/after that date — the per-variant rows behind the
+    changelog's rolled-up "N new GWAS associations" lines.
     """
     from . import holdback
 
@@ -705,6 +805,15 @@ def gwas_associations(trait: str | None = None, limit: int = 100, offset: int = 
         if rsid:
             where.append("lower(rsid) = lower(?)")
             params.append(rsid.strip())
+        if new_since:
+            tracked = con.execute("SELECT count(*) FROM information_schema.tables "
+                                  "WHERE table_name = 'association_first_seen'").fetchone()[0]
+            if not tracked:
+                return AssociationPage(total=0, limit=limit, offset=offset, trait=trait, hits=[],
+                                       note="First-seen dates aren't tracked in this store yet — run `locus refresh`.")
+            where.append("EXISTS (SELECT 1 FROM association_first_seen s WHERE s.rsid = associations.rsid "
+                         "AND s.mapped_trait IS NOT DISTINCT FROM associations.mapped_trait AND s.first_seen >= ?)")
+            params.append(new_since)
         base = " AND ".join(where)
         capped = has_freq and max_carrier_freq is not None and max_carrier_freq < 1
         clause = f"{base} AND carrier_freq <= {float(max_carrier_freq)}" if capped else base

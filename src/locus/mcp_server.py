@@ -233,7 +233,8 @@ def big_five() -> queries.BigFiveReport:
 
 @mcp.tool()
 def gwas_associations(trait: str = "", limit: int = 100, sort: str = "rarity",
-                      max_carrier_freq: float = queries.DEFAULT_MAX_CARRIER_FREQ) -> queries.AssociationPage:
+                      max_carrier_freq: float = queries.DEFAULT_MAX_CARRIER_FREQ,
+                      new_since: str = "", offset: int = 0) -> queries.AssociationPage:
     """GWAS Catalog risk alleles THIS genome carries (genome-wide significant, p<5e-8), optionally
     filtered by `trait` substring (e.g. 'type 2 diabetes', 'height'). WEAK / EXPLORATORY: single hits
     with tiny effects — do NOT sum them or read them like a calibrated score (use polygenic_risk for
@@ -242,24 +243,47 @@ def gwas_associations(trait: str = "", limit: int = 100, sort: str = "rarity",
     Default: only risk alleles carried by <= half of people of the person's ancestry (`carrier_freq`),
     rarest first — most people carry about half of all common risk alleles, so the full list is close
     to "everything". `max_carrier_freq=1` shows all; `sort="significance"` orders by p-value. Rare is
-    distinctive, not necessarily important: weigh the p-value too."""
+    distinctive, not necessarily important: weigh the p-value too.
+
+    `new_since` (ISO date, e.g. '2026-12-01') keeps only associations first seen by a refresh on or
+    after that date — the per-variant rows behind `whats_new`'s rolled-up "N new GWAS associations"
+    lines. Page with `limit`/`offset`; `total` is the full match."""
     err = _require_db()
     if err:
         return queries.AssociationPage(total=0, limit=limit, offset=0, hits=[])
-    return queries.gwas_associations(trait=trait or None, limit=limit, sort=sort,
-                                     max_carrier_freq=max_carrier_freq)
+    return queries.gwas_associations(trait=trait or None, limit=limit, offset=offset, sort=sort,
+                                     max_carrier_freq=max_carrier_freq, new_since=new_since or None)
 
 
 @mcp.tool()
-def whats_new(since: str = "", tier: str = "") -> queries.WhatsNew:
-    """What changed about THIS genome since the last `locus refresh` — the deterministic
-    changelog (e.g. ClinVar variants you carry that were newly classified pathogenic or
-    reclassified). Ranked strongest-first. Optionally filter by `since` (ISO date like
-    '2026-06-01') or `tier` ('strong'|'moderate'|'weak'|'info'). Empty if refresh hasn't run."""
+def whats_new(since: str = "", tier: str = "", source: str = "", kind: str = "", run: str = "",
+              limit: int = queries.WHATS_NEW_LIMIT, offset: int = 0) -> queries.WhatsNew:
+    """What changed about THIS genome — the deterministic changelog written by `locus refresh`
+    (e.g. ClinVar variants you carry that were newly classified pathogenic or reclassified).
+    Ranked strongest-first.
+
+    SCOPE — by default this covers the LATEST refresh run only. To look further back pass `since`
+    (ISO date like '2026-06-01': every run from then on) or `run` (one run's timestamp from the
+    `runs` list — a date prefix like '2026-11-08' works — or 'all' for the whole history). `runs`
+    lists the last 12 runs with per-tier counts, so check it for strong/moderate lines in earlier
+    runs; `whats_new(run='all', tier='strong')` finds them across the whole history.
+
+    FILTERS — `tier` ('strong'|'moderate'|'weak'|'info'), `source` ('clinvar'|'clingen'|'cpic'|
+    'gwas'|'litvar'|'pubmed'|'pgs_catalog') and `kind` narrow within the scope.
+
+    COMPLETENESS — `total`, `counts_by_tier` and `groups` always describe everything that matches.
+    `findings` is one page of it (`limit`/`offset`), though the first page always includes every
+    strong and moderate line. Read `truncated` and `showing` before summarising: if `truncated` is
+    true you have NOT seen everything — page with `next_offset` or say what you left out.
+
+    Lines with `n` > 1 are roll-ups: new GWAS associations are one line per paper (get the
+    per-variant rows from `gwas_associations(new_since=...)`), and ClinVar relabels within the
+    benign range are one line per run. Empty if refresh hasn't run."""
     err = _require_db()
     if err:
-        return queries.WhatsNew(total=0, counts_by_tier={}, findings=[])
-    return queries.whats_new(since=since or None, tier=tier or None)
+        return queries.WhatsNew(total=0, counts_by_tier={}, findings=[], scope=err)
+    return queries.whats_new(since=since or None, tier=tier or None, limit=limit, offset=offset,
+                             source=source or None, kind=kind or None, run=run or None)
 
 
 @mcp.tool()
@@ -431,8 +455,9 @@ def annual_review() -> str:
     """A yearly pass over what's changed and what matters."""
     return (
         "Give me an annual review of my genome. Please:\n"
-        "1. `whats_new` first — what changed since the last review (ClinVar reclassifications rank "
-        "above everything else; new literature is context, not news).\n"
+        "1. `whats_new` first, with `since` set to a year ago (its default is only the latest weekly "
+        "run) — what changed since the last review (ClinVar reclassifications rank above everything "
+        "else; new literature is context, not news). Check `truncated` before summarising.\n"
         "2. `secondary_findings` (ACMG-actionable) and `carrier_status`. For carrier_status, "
         "always report its `not_assessed` list — an empty result is not a negative screen.\n"
         "3. `pharmacogenomics` — flag anything relevant to medications I might be prescribed.\n"

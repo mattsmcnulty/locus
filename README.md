@@ -144,6 +144,7 @@ Run any command with `uv run locus <command>` (or activate the venv / add an ali
 | `locus gene-disease <GENE>` | ClinGen's curated gene-disease validity for a gene (Definitive → Refuted) |
 | `locus literature <gene\|rsID\|PMID>` | Recent PubMed papers on a gene/rsID, or (for a PubMed ID) which variants that study reported that you carry |
 | `locus refresh [--dry-run] [--force] [--sources clinvar,pgs,cpic,gwas,pubmed,litvar,clingen]` | Check tracked sources for new releases and re-interpret what changed (ClinVar reanalysis, new PGS, CPIC updates, new GWAS associations at your variants, new LitVar/PubMed papers on your variants & genes) |
+| `locus changelog-rebuild [--dry-run]` | One-off after upgrading: re-derive the stored changelog under the roll-up rules (originals kept in `watch_findings_raw`) |
 | `locus schedule install [--weekday N] [--hour H]` | Install a weekly macOS launchd job that runs `locus refresh` |
 | `locus schedule status` / `locus schedule uninstall` | Show / remove the scheduled job |
 | `locus holdback list` / `add <topic>` / `remove <topic>` | Hold back topics you'd rather not see (e.g. `alzheimers`, incl. APOE) — hidden from Claude, the app and reports; never deleted |
@@ -191,7 +192,7 @@ clients dispatch them reliably):
 **Literature** — `literature_for` (recent PubMed on a gene/rsID/topic), `variants_in_study` (which of a paper's variants you carry)
 **Interpretation** — `variant_dossier` (one call: ClinVar + AlphaMissense + gnomAD + GWAS + ClinGen + literature, weighed together), `gene_disease_validity` (ClinGen curation for a gene)
 **Personality** — `big_five` (Big Five polygenic indices — separate from polygenic risk, caveat included)
-**Living updates** — `whats_new` (the ranked changelog from `locus refresh`)
+**Living updates** — `whats_new` (the ranked changelog from `locus refresh`: latest run by default, `since`/`run` for history, paged, and it always says when it's showing only part of the match)
 
 **Guided workflows** (MCP prompts, pick them from Claude's prompt menu): *Annual genome review*, *Before starting a new medication*, *Family planning / carrier check*, *Explain a variant* — each one tells Claude which tools to combine and which caveats not to drop.
 
@@ -248,10 +249,22 @@ tool, the SPA **Changelog** tab, and `data/reports/whats_new.md`).
   and are deduped so a paper never surfaces twice.
 - **GWAS Catalog** — when a new catalog release lands, re-scans the variants you carry and flags
   newly-published genome-wide-significant associations (weak single hits, not a calibrated score).
-  Fully local — nothing variant-specific leaves the machine.
+  Fully local — nothing variant-specific leaves the machine. One changelog line **per paper** (a
+  single paper can add hundreds); the per-variant rows are in `gwas_associations(new_since=…)`. An
+  association is "new" once — if it drops out of the catalog and returns, it isn't reported again.
 - **ClinGen gene-disease validity** — flags when a *gene* you carry a notable (pathogenic, uncertain, or predicted-damaging) variant in is newly established as disease-causing, or has an existing link strengthened or refuted — the case no variant-level watcher catches because nothing about your variant changed.
 - **PGS Catalog** — reports newly published scores (suggest-only; you add relevant IDs to track).
-- **CPIC** — flags pharmacogenomic guideline updates touching genes you carry.
+- **CPIC** — CPIC re-versions every guideline at each database release, so a version bump alone is
+  one info line. Locus compares the *recommendations themselves* (public data; nothing about you is
+  sent) and lists a guideline only when they changed — at moderate tier only for a gene where your
+  result isn't the normal one.
+
+**Keeping the changelog readable.** A handful of changes matter and thousands don't, so the
+low-signal kinds are rolled up to one line each with a count (`n`): GWAS per paper, ClinVar relabels
+within the benign range (e.g. *Benign → Benign/Likely benign*) per run, PubMed per gene. Anything
+touching an uncertain, conflicting or pathogenic classification always gets its own line.
+Upgrading an existing store? Run `uv run locus changelog-rebuild` once (`--dry-run` to preview): it
+re-derives the stored history under these rules and keeps every original row in `watch_findings_raw`.
 
 Schedule it weekly (native macOS launchd):
 

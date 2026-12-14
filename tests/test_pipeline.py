@@ -366,15 +366,241 @@ def test_whats_new_query(genome):
     with connect(read_only=False) as con:
         load.append_findings(con, rows)
 
-    wn = queries.whats_new()
+    # Default scope is the LATEST run only — and it says so, and lists the earlier run.
+    latest = queries.whats_new()
+    assert latest.total == 1 and latest.findings[0].tier == "info"
+    assert "latest" in latest.scope.lower()
+    assert [r.ts for r in latest.runs] == ["2026-06-10T00:00:00", "2026-06-01T00:00:00"]
+    assert latest.runs[1].strong == 1                 # the earlier strong hit is visible in `runs`
+
+    wn = queries.whats_new(run="all")
     assert wn.total == 2
     assert wn.findings[0].tier == "strong"            # strongest first
     assert wn.counts_by_tier == {"strong": 1, "info": 1}
-    assert queries.whats_new(tier="strong").total == 1
+    assert not wn.truncated and wn.next_offset is None
+    assert queries.whats_new(run="all", tier="strong").total == 1
+    assert queries.whats_new(run="2026-06-01").total == 1    # one run, by date prefix
     assert queries.whats_new(since="2026-06-05").total == 1  # only the info one
+    assert queries.whats_new(run="all", source="pubmed").total == 1
     # v4 `url` column round-trips (clickable citation on PubMed/GWAS findings).
-    info = queries.whats_new(tier="info").findings[0]
-    assert info.url == "https://pubmed.ncbi.nlm.nih.gov/999/"
+    info = queries.whats_new(run="all", tier="info").findings[0]
+    assert info.url == "https://pubmed.ncbi.nlm.nih.gov/999/" and info.n == 1
+
+
+def test_whats_new_never_hides_a_partial_view(genome):
+    """Paging is explicit: totals and groups cover the whole match, `truncated`/`showing` flag a
+    partial page, and the first page always carries every strong + moderate line."""
+    from locus import ingest, load, queries
+    from locus.config import settings
+    from locus.db import connect
+
+    ingest.run(settings.genome_dir, normalize=True)
+    load.run()
+    ts = "2026-07-01T03:00:00"
+
+    def row(tier, i, n=1):
+        return (ts, "gwas" if tier == "weak" else "clinvar", f"k_{tier}", tier, None, None, None, None,
+                None, None, f"{tier} {i}", "", None, None, None, None, n)
+
+    rows = ([row("moderate", i) for i in range(5)] + [row("weak", i, n=10) for i in range(8)]
+            + [row("info", i) for i in range(4)])
+    with connect(read_only=False) as con:
+        load.append_findings(con, rows)
+
+    page = queries.whats_new(limit=2)
+    assert page.total == 17 and page.items == 5 + 80 + 4
+    assert page.returned == 5 and all(f.tier == "moderate" for f in page.findings)  # limit raised to fit
+    assert page.truncated and page.next_offset == 5 and "12 more" in page.showing
+    assert {(g.kind, g.lines, g.items) for g in page.groups} == {
+        ("k_moderate", 5, 5), ("k_weak", 8, 80), ("k_info", 4, 4)}
+    rest = queries.whats_new(limit=50, offset=page.next_offset)
+    assert rest.returned == 12 and not rest.truncated and "everything" in rest.showing
+    assert [f.tier for f in rest.findings] == ["weak"] * 8 + ["info"] * 4     # info is reachable
+    assert queries.whats_new(tier="info").returned == 4
+
+
+def test_condense_rolls_up_noise_and_keeps_signal():
+    """condense: GWAS per paper, benign-range ClinVar relabels per run, legacy CPIC bumps and
+    per-paper PubMed rows per group — and never touches a change that could matter. Pure."""
+    from locus.refresh import Finding, classify_gwas_delta, condense
+
+    def a(pmid):
+        return {"dosage": 1, "pmid": pmid, "chrom": "chr7", "pos": 9, "or_beta": "1.2", "pval": 1e-12}
+
+    gwas = classify_gwas_delta({}, {
+        ("rs1", "height"): a("100"), ("rs2", "height"): a("100"), ("rs3", "bmi"): a("100"),
+        ("rs4", "asthma"): a("200")})
+
+    def cv(old, new, kind="reclassified", tier="weak"):
+        return Finding(source="clinvar", kind=kind, tier=tier, title=f"G:1 ({old}→{new})",
+                       old_value=old, new_value=new)
+
+    keep = [cv("Benign", "Uncertain_significance"),                       # leaves the benign range
+            cv("Uncertain_significance", "Conflicting_classifications_of_pathogenicity"),
+            cv("Benign", "Pathogenic", kind="newly_pathogenic", tier="strong"),
+            Finding(source="litvar", kind="new_study", tier="info", title="paper", rsid="rs9")]
+    noise = [cv("Benign", "Benign/Likely_benign"), cv(None, "Likely_benign"), cv("Likely_benign", "Benign")]
+    legacy = ([Finding(source="cpic", kind="guideline_update", tier="moderate", title=f"g{i}") for i in range(29)]
+              + [Finding(source="pubmed", kind="new_study", tier="info", gene="BRCA1", title=f"p{i}")
+                 for i in range(3)])
+
+    out = condense(gwas + keep + noise + legacy)
+    for f in keep:
+        assert f in out                                                   # untouched, same objects
+    roll = {(f.source, f.kind): f for f in out if f not in keep and f.source != "gwas"}
+    papers = sorted((f for f in out if f.source == "gwas"), key=lambda f: -f.n)
+    assert [(f.kind, f.tier, f.n, f.release) for f in papers] == [
+        ("new_associations", "weak", 3, "100"), ("new_associations", "weak", 1, "200")]
+    assert "height" in papers[0].title and "+1 more trait" in papers[0].title
+    assert "rs1" not in papers[0].detail                                  # no per-variant IDs in a roll-up
+    assert papers[0].url == "https://pubmed.ncbi.nlm.nih.gov/100/"
+    b = roll[("clinvar", "benign_relabels")]
+    assert (b.tier, b.n) == ("info", 3) and "Benign → Benign/Likely_benign (1)" in b.detail
+    c = roll[("cpic", "release")]
+    assert (c.tier, c.n) == ("info", 29)
+    p = roll[("pubmed", "new_studies")]
+    assert (p.tier, p.n, p.gene) == ("info", 3, "BRCA1")
+    assert len(out) == len(keep) + 2 + 3
+    assert condense(out) == out                                           # idempotent
+
+
+def test_cpic_release_is_not_a_guideline_change():
+    """CPIC re-versions every guideline at each release. That alone is one info line; only a
+    guideline whose recommendations changed is listed, and it's moderate only for a gene where
+    this genome's result isn't the normal one."""
+    from locus.refresh import _cpic_findings
+
+    names = {"1": "CYP2C19 and Clopidogrel", "2": "TPMT and Thiopurines", "3": "CFTR and Ivacaftor"}
+    genes = {"1": ["CYP2C19"], "2": ["TPMT"], "3": ["CFTR"]}
+    status = {"CYP2C19": True, "TPMT": False}        # non-normal CYP2C19, normal TPMT, CFTR not called
+
+    def chk(prev_v, cur_v, prev_c, cur_c):
+        return {"prev_versions": prev_v, "versions": cur_v, "names": names, "genes": genes,
+                "prev_content": prev_c, "content": cur_c}
+
+    same = {"1": "a", "2": "b", "3": "c"}
+    v1, v2 = {"1": 72, "2": 72, "3": 72}, {"1": 73, "2": 73, "3": 73}
+    assert _cpic_findings(chk({}, v1, {}, same), status) == []            # first run: baseline only
+
+    bump = _cpic_findings(chk(v1, v2, same, same), status)                # release, nothing changed
+    assert [(f.kind, f.tier, f.n) for f in bump] == [("release", "info", 3)]
+
+    real = _cpic_findings(chk(v1, v2, same, {"1": "A2", "2": "B2", "3": "c"}), status)
+    by = {f.title.split(": ")[-1]: f for f in real if f.kind == "guideline_changed"}
+    assert by["CYP2C19 and Clopidogrel"].tier == "moderate"
+    assert by["TPMT and Thiopurines"].tier == "info"
+    assert [f.kind for f in real].count("release") == 1 and "2 with changed" in real[-1].title
+
+    # Recommendations couldn't be fetched (content None): no per-guideline claims, and it says so.
+    blind = _cpic_findings(chk(v1, v2, same, None), status)
+    assert [f.kind for f in blind] == ["release"] and "could not be fetched" in blind[0].detail
+    # No baseline for content yet (first run after upgrading): nothing is called "changed".
+    assert [f.kind for f in _cpic_findings(chk(v1, v2, {}, same), status)] == ["release"]
+    new = _cpic_findings(chk(v1, {**v1, "4": 1}, same, same), status)
+    assert [f.kind for f in new] == ["guideline_new"]
+
+
+def _carried(rsid, trait, pmid="100"):
+    from locus import gwas
+
+    return gwas.Carried(rsid=rsid, chrom="chr7", pos=9, risk_allele="T", dosage=1, zygosity="het",
+                        trait=trait, mapped_trait=trait, pval=1e-12, or_beta="1.2", pmid=pmid)
+
+
+def test_gwas_association_is_new_only_once(genome, monkeypatch):
+    """An association that drops out of the catalog and comes back is not reported twice, and
+    `gwas_associations(new_since=…)` returns the per-variant rows behind a rolled-up line."""
+    from locus import ancestry, download, gwas, ingest, load, queries, refresh
+    from locus.config import settings
+
+    ingest.run(settings.genome_dir, normalize=True)
+    load.run()
+    monkeypatch.setattr(download, "setup_gwas", lambda: settings.annotations_dir / "x.tsv")
+    monkeypatch.setattr(gwas, "parse", lambda tsv: [])
+    monkeypatch.setattr(ancestry, "stored_superpop", lambda: None)
+    carried: list = []
+    monkeypatch.setattr(gwas, "compute", lambda assocs, pop: list(carried))
+
+    carried[:] = [_carried("rs1", "height")]
+    assert refresh._reanalyze_gwas("2026-01-04T03:00:00") == []           # baseline: silent
+    carried[:] = [_carried("rs1", "height"), _carried("rs2", "bmi")]
+    assert [f.rsid for f in refresh._reanalyze_gwas("2026-01-11T03:00:00")] == ["rs2"]
+    carried[:] = [_carried("rs1", "height")]                              # rs2 drops out…
+    assert refresh._reanalyze_gwas("2026-01-18T03:00:00") == []
+    carried[:] = [_carried("rs1", "height"), _carried("rs2", "bmi"), _carried("rs3", "asthma")]
+    again = refresh._reanalyze_gwas("2026-01-25T03:00:00")                # …and returns with rs3
+    assert [f.rsid for f in again] == ["rs3"]
+
+    assert load.known_associations() == {("rs1", "height"), ("rs2", "bmi"), ("rs3", "asthma")}
+    page = queries.gwas_associations(new_since="2026-01-20", max_carrier_freq=None)
+    assert [h.rsid for h in page.hits] == ["rs3"]
+    assert {h.rsid for h in queries.gwas_associations(new_since="2026-01-05", max_carrier_freq=None).hits} \
+        == {"rs2", "rs3"}                                                 # the baseline (rs1) is never "new"
+
+
+def test_rebuild_changelog_archives_then_condenses(genome):
+    """The one-off rebuild keeps every original row in watch_findings_raw, re-derives the changelog
+    run by run, drops GWAS rows repeated across runs, seeds first-seen, and is safe to re-run."""
+    from locus import ingest, load, queries, refresh
+    from locus.config import settings
+    from locus.db import connect
+
+    ingest.run(settings.genome_dir, normalize=True)
+    load.run()
+    load.write_associations([_carried("rs1", "height"), _carried("rs5", "bmi")])
+
+    def g(ts, rsid, trait, pmid="100"):
+        return (ts, "gwas", "new_association", "weak", "chr7", 9, None, None, rsid, None,
+                f"{rsid} ↔ {trait} — you carry 1 risk allele(s)", "d", None, "1.2", pmid,
+                f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/")
+
+    def other(ts, source, kind, tier, title, old=None, new=None):
+        return (ts, source, kind, tier, "chr1", 5, "A", "G", None, "GENE", title, "", old, new, None, None)
+
+    r1, r2 = "2026-08-02T03:00:00", "2026-08-09T03:00:00"
+    old_rows = (
+        [g(r1, "rs1", "height"), g(r1, "rs2", "height"), g(r1, "rs3", "bmi", "200")]
+        + [other(r1, "clinvar", "newly_pathogenic", "strong", "GENE:5 now Pathogenic", "Benign", "Pathogenic")]
+        + [g(r2, "rs1", "height"), g(r2, "rs4", "asthma")]                # rs1 is a repeat of run 1
+        + [other(r2, "cpic", "guideline_update", "moderate", f"CPIC guideline updated: g{i}") for i in range(29)]
+        + [other(r2, "clinvar", "reclassified", "weak", f"v{i}", "Benign", "Benign/Likely_benign")
+           for i in range(40)]
+        + [other(r2, "clinvar", "reclassified", "weak", "real", "Benign", "Uncertain_significance")])
+    with connect(read_only=False) as con:
+        load.append_findings(con, old_rows)
+
+    dry = refresh.rebuild_changelog(dry_run=True)
+    assert dry["before"] == len(old_rows) and dry["after"] < 10
+    assert queries.whats_new(run="all").total == len(old_rows)            # dry-run wrote nothing
+
+    res = refresh.rebuild_changelog()
+    assert res["archived"] == len(old_rows) and res["gwas_repeats_dropped"] == 1
+    wn = queries.whats_new(run="all")
+    got = sorted((f.ts, f.source, f.kind, f.tier, f.n) for f in wn.findings)
+    assert got == sorted([
+        (r1, "clinvar", "newly_pathogenic", "strong", 1),
+        (r1, "gwas", "new_associations", "weak", 2),                      # paper 100: rs1 + rs2
+        (r1, "gwas", "new_associations", "weak", 1),                      # paper 200: rs3
+        (r2, "gwas", "new_associations", "weak", 1),                      # rs4 only — rs1 already reported
+        (r2, "cpic", "release", "info", 29),
+        (r2, "clinvar", "benign_relabels", "info", 40),
+        (r2, "clinvar", "reclassified", "weak", 1),
+    ])
+    assert wn.items == 1 + 2 + 1 + 1 + 29 + 40 + 1
+    with connect(read_only=True) as con:
+        assert con.execute("SELECT count(*) FROM watch_findings_raw").fetchone()[0] == len(old_rows)
+        seen = dict(con.execute("SELECT rsid, first_seen FROM association_first_seen").fetchall())
+    assert seen == {"rs1": r1, "rs2": r1, "rs3": r1, "rs4": r2, "rs5": None}  # rs5: carried, never reported
+
+    # A refresh after the rebuild appends condensed rows; rebuilding again must keep them as they are.
+    r3 = "2026-08-16T03:00:00"
+    with connect(read_only=False) as con:
+        load.append_findings(con, [f.row(r3) for f in refresh.condense(
+            [refresh.Finding(source="litvar", kind="new_study", tier="info", title="later")])])
+    before = [(f.ts, f.title, f.n) for f in queries.whats_new(run="all").findings]
+    again = refresh.rebuild_changelog()
+    assert again["archived"] == len(old_rows)                             # archive untouched
+    assert [(f.ts, f.title, f.n) for f in queries.whats_new(run="all").findings] == before
 
 
 def test_panels_integrity():

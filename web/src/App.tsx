@@ -548,31 +548,72 @@ function TraitsView() {
   );
 }
 
+const CHANGELOG_PAGE = 100;
+
 function ChangelogView() {
-  const { data, loading, error, run } = useAsync<WhatsNew>();
+  const [run, setRun] = useState("");   // "" = latest run, "all" = whole history, else a run timestamp
+  const [tier, setTier] = useState("");
+  const [data, setData] = useState<WhatsNew | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async (offset: number) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const page = await api.whatsNew({ run, tier, limit: CHANGELOG_PAGE, offset });
+      // "Load more" appends to what is already shown; a new run/tier starts over.
+      setData((prev) => (offset && prev ? { ...page, findings: [...prev.findings, ...page.findings] } : page));
+    } catch (e) {
+      setError(String((e as Error).message ?? e));
+    } finally {
+      setLoading(false);
+    }
+  };
   useEffect(() => {
-    run(() => api.whatsNew());
-  }, []);
-  if (loading) return <p>Loading…</p>;
+    load(0);
+  }, [run, tier]);
+
   if (error) return <div className="banner error">{error}</div>;
-  if (!data || data.total === 0)
+  if (!data) return <p>Loading…</p>;
+  if (data.runs.length === 0)
     return <p className="hint">Nothing new yet. Run <code>locus refresh</code> to check for newly-published findings (ClinVar reclassifications, new GWAS associations at your variants, new PubMed papers on your genes).</p>;
   const order = ["strong", "moderate", "weak", "info"];
+  const runLabel = (r: { ts: string; lines: number; strong: number; moderate: number }) =>
+    `${r.ts.replace("T", " ").slice(0, 16)} — ${r.lines} line${r.lines === 1 ? "" : "s"}` +
+    (r.strong ? ` · ${r.strong} strong` : "") + (r.moderate ? ` · ${r.moderate} moderate` : "");
   return (
     <section>
       <h3>What's new in your genome</h3>
-      <p className="hint">
-        {data.total} finding(s) from the last <code>locus refresh</code>
-        {Object.entries(data.counts_by_tier).map(([t, n]) => ` · ${n} ${t}`).join("")}
+      <p>
+        <select value={run} onChange={(e) => setRun(e.target.value)}>
+          <option value="">Latest refresh</option>
+          <option value="all">All refreshes</option>
+          {data.runs.map((r) => (
+            <option key={r.ts} value={r.ts}>{runLabel(r)}</option>
+          ))}
+        </select>{" "}
+        <select value={tier} onChange={(e) => setTier(e.target.value)}>
+          <option value="">All tiers</option>
+          {order.map((t) => (
+            <option key={t} value={t}>{t[0].toUpperCase() + t.slice(1)}</option>
+          ))}
+        </select>
       </p>
-      {order.filter((t) => data.findings.some((f) => f.tier === t)).map((tier) => (
-        <div key={tier}>
-          <h4 className={tier === "strong" ? "sig-path" : ""}>{tier[0].toUpperCase() + tier.slice(1)}</h4>
-          {data.findings.filter((f) => f.tier === tier).map((f, i) => (
+      <p className="hint">
+        {data.scope} {data.total} line(s) covering {data.items.toLocaleString()} finding(s)
+        {order.filter((t) => data.counts_by_tier[t]).map((t) => ` · ${data.counts_by_tier[t]} ${t}`).join("")}
+      </p>
+      {data.total === 0 && <p className="hint">Nothing matches.</p>}
+      {order.filter((t) => data.findings.some((f) => f.tier === t)).map((t) => (
+        <div key={t}>
+          <h4 className={t === "strong" ? "sig-path" : ""}>{t[0].toUpperCase() + t.slice(1)}</h4>
+          {data.findings.filter((f) => f.tier === t).map((f, i) => (
             <div key={i} className="bar-row">
               <span className="bar-label">{f.title}</span>
               <span className="bar-val">
                 {f.chrom ? `${f.chrom}:${f.pos?.toLocaleString()}` : f.source}
+                {run === "all" ? ` · ${f.ts.slice(0, 10)}` : ""}
               </span>
               {f.detail && <span className="hint" style={{ flexBasis: "100%" }}>{f.detail}</span>}
               {f.url && (
@@ -586,6 +627,14 @@ function ChangelogView() {
           ))}
         </div>
       ))}
+      <p className="hint">
+        Showing {data.findings.length} of {data.total} line(s).{" "}
+        {data.truncated && data.next_offset !== null && (
+          <button disabled={loading} onClick={() => load(data.next_offset!)}>
+            {loading ? "Loading…" : `Load ${Math.min(CHANGELOG_PAGE, data.total - data.findings.length)} more`}
+          </button>
+        )}
+      </p>
       <p className="hint">{data.note}</p>
     </section>
   );

@@ -162,7 +162,7 @@ def _traits() -> str:
 
 
 def _whats_new() -> str:
-    wn = queries.whats_new(limit=15)
+    wn = queries.whats_new(run=queries.WHATS_NEW_ALL, limit=15)  # strongest of the whole history
     rows = [[f'<span class="pill {"warn" if f.tier in ("strong", "moderate") else "info"}">{_e(f.tier)}</span>',
              _e(f.title[:90]), _e(f.source)] for f in wn.findings]
     return _table(["Tier", "Finding", "Source"], rows, "Nothing yet — run <code>locus refresh</code>.")

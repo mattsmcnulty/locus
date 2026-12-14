@@ -209,7 +209,15 @@ def _create_schema(con: duckdb.DuckDBPyConnection) -> None:
             ts VARCHAR, source VARCHAR, kind VARCHAR, tier VARCHAR,
             chrom VARCHAR, pos BIGINT, ref VARCHAR, alt VARCHAR, rsid VARCHAR, gene VARCHAR,
             title VARCHAR, detail VARCHAR, old_value VARCHAR, new_value VARCHAR,
-            release VARCHAR, url VARCHAR
+            release VARCHAR, url VARCHAR,
+            -- how many underlying items a rolled-up line stands for (1 for a plain finding)
+            n INTEGER DEFAULT 1
+        );
+        -- When each carried GWAS association was first seen (NULL = present at the baseline).
+        -- Outlives the `associations` table (which is rebuilt on every GWAS re-analysis), so an
+        -- association that drops out and comes back is never reported as new twice.
+        CREATE TABLE IF NOT EXISTS association_first_seen(
+            rsid VARCHAR, mapped_trait VARCHAR, chrom VARCHAR, pos BIGINT, first_seen VARCHAR
         );
         -- Single-SNP traits / wellness + HLA proxy (preserved across a variant reload).
         CREATE TABLE IF NOT EXISTS traits(
@@ -373,20 +381,73 @@ def upsert_source(con: duckdb.DuckDBPyConnection, name: str, *, version: str, ur
                 [name, version, url, checksum, license, last_checked, last_updated])
 
 
-def append_findings(con: duckdb.DuckDBPyConnection, rows: list[tuple]) -> int:
-    """Append ``watch_findings`` rows. Each row matches the watch_findings column order:
-    (ts, source, kind, tier, chrom, pos, ref, alt, rsid, gene, title, detail,
-    old_value, new_value, release, url)."""
-    if not rows:
-        return 0
+_FINDING_COLS = ("ts", "source", "kind", "tier", "chrom", "pos", "ref", "alt", "rsid", "gene",
+                 "title", "detail", "old_value", "new_value", "release", "url", "n")
+
+
+def ensure_changelog_schema(con: duckdb.DuckDBPyConnection) -> None:
+    """Create / migrate the changelog tables in place so old history is preserved."""
     con.execute("CREATE TABLE IF NOT EXISTS watch_findings(ts VARCHAR, source VARCHAR, kind VARCHAR, "
                 "tier VARCHAR, chrom VARCHAR, pos BIGINT, ref VARCHAR, alt VARCHAR, rsid VARCHAR, "
                 "gene VARCHAR, title VARCHAR, detail VARCHAR, old_value VARCHAR, new_value VARCHAR, "
-                "release VARCHAR, url VARCHAR)")
-    # Migrate a pre-v4 store in place so old changelog history is preserved.
-    con.execute("ALTER TABLE watch_findings ADD COLUMN IF NOT EXISTS url VARCHAR")
-    con.executemany("INSERT INTO watch_findings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                "release VARCHAR, url VARCHAR, n INTEGER DEFAULT 1)")
+    con.execute("ALTER TABLE watch_findings ADD COLUMN IF NOT EXISTS url VARCHAR")       # pre-v4
+    con.execute("ALTER TABLE watch_findings ADD COLUMN IF NOT EXISTS n INTEGER DEFAULT 1")  # pre-v7
+    con.execute("CREATE TABLE IF NOT EXISTS association_first_seen(rsid VARCHAR, mapped_trait VARCHAR, "
+                "chrom VARCHAR, pos BIGINT, first_seen VARCHAR)")
+
+
+def append_findings(con: duckdb.DuckDBPyConnection, rows: list[tuple]) -> int:
+    """Append ``watch_findings`` rows. Each row follows ``_FINDING_COLS``:
+    (ts, source, kind, tier, chrom, pos, ref, alt, rsid, gene, title, detail,
+    old_value, new_value, release, url[, n]) — ``n`` (items a rolled-up line stands for) defaults to 1."""
+    if not rows:
+        return 0
+    ensure_changelog_schema(con)
+    full = [tuple(r) if len(r) == len(_FINDING_COLS) else (*r, 1) for r in rows]
+    con.executemany(
+        f"INSERT INTO watch_findings ({', '.join(_FINDING_COLS)}) "
+        f"VALUES ({', '.join('?' * len(_FINDING_COLS))})", full)
     return len(rows)
+
+
+def known_associations() -> set[tuple]:
+    """(rsid, mapped_trait) keys of every GWAS association ever seen in this genome."""
+    import duckdb as _d
+
+    if not settings.db_path.exists():
+        return set()
+    con = _d.connect(str(settings.db_path), read_only=True)
+    try:
+        return set(con.execute("SELECT rsid, mapped_trait FROM association_first_seen").fetchall())
+    except _d.Error:  # table absent on a store that predates it
+        return set()
+    finally:
+        con.close()
+
+
+def mark_associations_seen(first_seen: str | None, con: duckdb.DuckDBPyConnection | None = None) -> int:
+    """Record every association in ``associations`` that isn't known yet, stamped ``first_seen``
+    (None = baseline: it was already there when watching began). Returns how many were added."""
+    import duckdb as _d
+
+    own = con is None
+    if own:
+        con = _d.connect(str(settings.db_path))
+    try:
+        ensure_changelog_schema(con)
+        before = con.execute("SELECT count(*) FROM association_first_seen").fetchone()[0]
+        con.execute(
+            "INSERT INTO association_first_seen "
+            "SELECT a.rsid, a.mapped_trait, any_value(a.chrom), any_value(a.pos), ? "
+            "FROM associations a WHERE NOT EXISTS ("
+            "  SELECT 1 FROM association_first_seen s WHERE s.rsid = a.rsid "
+            "  AND s.mapped_trait IS NOT DISTINCT FROM a.mapped_trait) "
+            "GROUP BY a.rsid, a.mapped_trait", [first_seen])
+        return con.execute("SELECT count(*) FROM association_first_seen").fetchone()[0] - before
+    finally:
+        if own:
+            con.close()
 
 
 def mark_seen(con: duckdb.DuckDBPyConnection, source: str, ids: list[str]) -> None:

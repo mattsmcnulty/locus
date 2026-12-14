@@ -299,6 +299,10 @@ def _held_predicates(spec: HoldbackSpec) -> dict[str, str]:
         "pgx_drugs": f"{gene_list_has('gene')} OR {kw('drug', 'recommendation')}",
         "watch_findings": (f"{gene_list_has('gene')} OR {rsid_in('rsid')} OR {kw('title', 'detail')} "
                            f"OR {in_span()}"),
+        # The pre-rollup archive and the first-seen ledger hold the same facts — filter them the same way.
+        "watch_findings_raw": (f"{gene_list_has('gene')} OR {rsid_in('rsid')} OR {kw('title', 'detail')} "
+                               f"OR {in_span()}"),
+        "association_first_seen": f"{rsid_in('rsid')} OR {kw('mapped_trait')} OR {in_span()}",
     }
 
 

@@ -20,6 +20,7 @@ part of the VCF, is ever transmitted; all matching against the genome happens lo
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,11 +60,12 @@ class Finding:
     new_value: str | None = None
     release: str | None = None
     url: str | None = None       # citation / source link (PubMed, GWAS Catalog)
+    n: int = 1                   # items a rolled-up line stands for (1 = a plain finding)
 
     def row(self, ts: str) -> tuple:
         return (ts, self.source, self.kind, self.tier, self.chrom, self.pos, self.ref,
                 self.alt, self.rsid, self.gene, self.title, self.detail,
-                self.old_value, self.new_value, self.release, self.url)
+                self.old_value, self.new_value, self.release, self.url, self.n)
 
 
 # ── HTTP probes (small, generic queries only) ──────────────────────────────────
@@ -220,46 +222,112 @@ def check_clinvar(man: dict) -> dict | None:
             "url": f"{download.CLINVAR_BASE}/clinvar.vcf.gz", "changed": remote_md5 != current}
 
 
-def check_cpic(man: dict) -> dict | None:
-    """Probe CPIC guideline versions. Returns {version, versions, names, prev_versions, changed}."""
+_CPIC_API = "https://api.cpicpgx.org/v1"
+_NON_RESULT_PHENOTYPES = ("", "n/a", "no result", "indeterminate")
+
+
+def _cpic_content_hashes() -> dict[str, str] | None:
+    """Hash each guideline's actual recommendations (public CPIC data; nothing about this genome
+    is sent). CPIC's per-guideline ``version`` is a counter that bumps on *every* guideline at
+    each database release, so it can't tell a real change from a re-release — the content can."""
     import hashlib
 
-    data = _http_json("https://api.cpicpgx.org/v1/guideline?select=id,name,version")
+    recs = _http_json(f"{_CPIC_API}/recommendation?select=guidelineid,drugid,lookupkey,population,"
+                      "classification,implications,drugrecommendation", timeout=60)
+    if not isinstance(recs, list) or not recs:
+        return None
+    by_gid: dict[str, list[str]] = {}
+    for r in recs:
+        by_gid.setdefault(str(r.get("guidelineid")), []).append(json.dumps(
+            [r.get(k) for k in ("drugid", "lookupkey", "population", "classification",
+                                "implications", "drugrecommendation")], sort_keys=True, default=str))
+    return {gid: hashlib.sha1("\n".join(sorted(rows)).encode()).hexdigest()[:16]
+            for gid, rows in by_gid.items()}
+
+
+def check_cpic(man: dict) -> dict | None:
+    """Probe CPIC. Returns {version, versions, names, genes, content, prev_versions, prev_content,
+    changed}. ``content`` is None when the recommendations couldn't be fetched (kept as-is then)."""
+    import hashlib
+
+    data = _http_json(f"{_CPIC_API}/guideline?select=id,name,version,genes")
     if not isinstance(data, list) or not data:
         return None
     versions = {str(g["id"]): g.get("version") for g in data if "id" in g}
     names = {str(g["id"]): g.get("name", "") for g in data}
+    genes = {str(g["id"]): [x for x in (g.get("genes") or []) if x] for g in data if "id" in g}
     sig = ";".join(f"{k}:{versions[k]}" for k in sorted(versions))
     version = hashlib.md5(sig.encode()).hexdigest()[:12]
     prev = manifest.get(man, "cpic")
     prev_versions = prev.get("versions") if isinstance(prev.get("versions"), dict) else {}
-    return {"version": version, "versions": versions, "names": names,
-            "prev_versions": prev_versions, "url": "https://api.cpicpgx.org/v1/guideline",
+    prev_content = prev.get("content") if isinstance(prev.get("content"), dict) else {}
+    return {"version": version, "versions": versions, "names": names, "genes": genes,
+            "content": _cpic_content_hashes(), "prev_versions": prev_versions,
+            "prev_content": prev_content, "url": f"{_CPIC_API}/guideline",
             "changed": version != prev.get("version")}
 
 
-def _cpic_findings(check: dict) -> list[Finding]:
-    """Surface CPIC guideline version bumps that touch a gene the genome has a PGx call for."""
+def _pgx_gene_status() -> dict[str, bool]:
+    """PGx gene -> True when this genome's result is something other than the normal/typical one."""
+    with connect(read_only=True) as con:
+        try:
+            rows = con.execute("SELECT gene, phenotype FROM pgx_genes").fetchall()
+        except Exception:  # noqa: BLE001 - table may be absent
+            rows = []
+    status: dict[str, bool] = {}
+    for gene, phenotype in rows:
+        if not gene:
+            continue
+        p = (phenotype or "").strip().lower()
+        status[gene.upper()] = status.get(gene.upper(), False) or (
+            p not in _NON_RESULT_PHENOTYPES and "normal" not in p)
+    return status
+
+
+def _cpic_findings(check: dict, status: dict[str, bool] | None = None) -> list[Finding]:
+    """What a CPIC release means for this genome.
+
+    Every release re-versions all guideline records, so a version bump alone is one ``info`` line.
+    A guideline whose *recommendations* actually changed (or a brand-new guideline) gets its own
+    line: ``moderate`` when it covers a gene where your result isn't the normal one, ``info``
+    otherwise. Pure given ``status`` (gene -> non-normal result?), which is read from the store
+    when omitted."""
     prev, cur, names = check["prev_versions"], check["versions"], check["names"]
     if not prev:  # first run — just record the baseline, don't flood
         return []
-    with connect(read_only=True) as con:
-        try:
-            genes = {g for (g,) in con.execute("SELECT DISTINCT gene FROM pgx_genes").fetchall() if g}
-        except Exception:  # noqa: BLE001 - table may be absent
-            genes = set()
+    status = _pgx_gene_status() if status is None else status
+    content, prev_content = check.get("content") or {}, check.get("prev_content") or {}
+    genes = check.get("genes") or {}
+
+    def line(gid: str, kind: str, what: str) -> Finding:
+        gs = [g.upper() for g in genes.get(gid, [])]
+        mine = [g for g in gs if status.get(g)]
+        if mine:
+            tier, why = "moderate", (f"It covers {', '.join(mine)}, where your result is not the normal "
+                                     f"one — re-check the dosing guidance via `pharmacogenomics`.")
+        else:
+            tier, why = "info", "Your result for the gene(s) it covers is the normal one, or not called."
+        return Finding(source="cpic", kind=kind, tier=tier, gene=", ".join(gs) or None,
+                       title=f"CPIC {what}: {names.get(gid, gid)}", detail=why,
+                       new_value=str(cur.get(gid)), release=str(cur.get(gid)))
+
     out: list[Finding] = []
-    for gid, ver in cur.items():
-        if prev.get(gid) == ver:
-            continue
-        name = names.get(gid, "")
-        if any(g and g in name for g in genes):
-            out.append(Finding(
-                source="cpic", kind="guideline_update", tier="moderate",
-                title=f"CPIC guideline updated: {name}",
-                detail="A pharmacogenomic guideline for a gene you carry a result for changed — "
-                       "re-check the dosing guidance via `pharmacogenomics`.",
-                new_value=str(ver), release=str(ver)))
+    for gid in cur:
+        if gid not in prev:
+            out.append(line(gid, "guideline_new", "published a new guideline"))
+        elif prev_content and gid in content and content[gid] != prev_content.get(gid):
+            out.append(line(gid, "guideline_changed", "changed the recommendations in"))
+    bumped = [gid for gid, ver in cur.items() if gid in prev and prev[gid] != ver]
+    if bumped:
+        real = sum(1 for f in out if f.kind == "guideline_changed")
+        out.append(Finding(
+            source="cpic", kind="release", tier="info", n=len(bumped),
+            title=f"CPIC database release — {len(bumped)} guideline record(s) re-versioned, "
+                  f"{real} with changed recommendations",
+            detail="CPIC re-versions every guideline at each release; only guidelines whose "
+                   "recommendations actually changed are listed separately."
+                   + ("" if content else " (Recommendation content could not be fetched this run, "
+                                         "so content changes were not checked.)")))
     return out
 
 
@@ -373,8 +441,11 @@ def check_gwas(man: dict) -> dict | None:
     return {"version": stamp, "url": download.GWAS_ASSOC_ZIP, "changed": stamp != prev.get("version")}
 
 
-def _reanalyze_gwas() -> list[Finding]:
-    """Snapshot carried associations → re-fetch the catalog → recompute → diff (new carried hits)."""
+def _reanalyze_gwas(ts: str | None = None) -> list[Finding]:
+    """Snapshot carried associations → re-fetch the catalog → recompute → diff (new carried hits).
+
+    "New" means never seen before in this genome (``association_first_seen``), not merely absent
+    from the previous run — an association that drops out and returns isn't news twice."""
     from . import gwas
 
     console.print("[bold]GWAS re-analysis:[/] snapshotting carried associations…")
@@ -388,10 +459,15 @@ def _reanalyze_gwas() -> list[Finding]:
     carried = gwas.compute(gwas.parse(tsv), ancestry.stored_superpop())
     load.write_associations(carried)
     cur = _snapshot_gwas()
-    if not prev:  # first time associations exist — record the baseline, don't flood
+    known = load.known_associations()
+    if not prev and not known:  # first time associations exist — record the baseline, don't flood
+        load.mark_associations_seen(None)
         console.print(f"GWAS baseline recorded ({len(cur):,} carried associations).")
         return []
-    findings = classify_gwas_delta(prev, cur)
+    # A store from before first-seen tracking: everything carried last run counts as already known.
+    seen = dict.fromkeys(known | set(prev), True)
+    findings = classify_gwas_delta(seen, cur)
+    load.mark_associations_seen(ts or manifest.now_iso())
     console.print(f"GWAS re-analysis: {len(findings)} newly-carried association(s) "
                   f"(prev {len(prev):,} → now {len(cur):,}).")
     return findings
@@ -696,6 +772,189 @@ def _reanalyze_clingen() -> list[Finding]:
     return findings
 
 
+# ── Roll-ups: keep the changelog readable (pure; unit-testable) ───────────────────
+# Three kinds of entry are individually meaningless and arrive by the hundred or thousand: new GWAS
+# associations (a big paper adds hundreds at once), ClinVar relabels between shades of benign, and
+# the two legacy kinds older stores still hold (per-paper PubMed rows, per-guideline CPIC version
+# bumps). Left as one row each they bury the handful of entries that matter and blow through any
+# page size. ``condense`` turns each group into one line that carries its count in ``n``.
+def _benign_side(sig: str | None) -> bool:
+    """No classification, or a benign / likely-benign one (nothing uncertain, conflicting or pathogenic)."""
+    if not sig:
+        return True
+    s = sig.lower()
+    return "benign" in s and not any(w in s for w in ("pathogenic", "conflicting", "uncertain"))
+
+
+def _gwas_trait(f: Finding) -> str:
+    """The trait of a per-association GWAS finding (its title is "rsID ↔ trait — you carry …")."""
+    t = f.title.split(" ↔ ", 1)[-1]
+    return t.rsplit(" — you carry", 1)[0].strip() or "unspecified trait"
+
+
+def _top(counts: dict[str, int], k: int) -> list[tuple[str, int]]:
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+
+
+def _rollup_gwas(group: list[Finding]) -> list[Finding]:
+    """One line per paper: "N new associations at variants you carry — trait (+k more traits)"."""
+    by_paper: dict[str | None, list[Finding]] = {}
+    for f in group:
+        by_paper.setdefault(f.release, []).append(f)
+    out: list[Finding] = []
+    for pmid, fs in by_paper.items():
+        traits: dict[str, int] = {}
+        for f in fs:
+            traits[_gwas_trait(f)] = traits.get(_gwas_trait(f), 0) + 1
+        top = _top(traits, 6)
+        n_variants = len({f.rsid for f in fs if f.rsid})
+        lead = top[0][0]
+        more = f" (+{len(traits) - 1} more trait{'s' if len(traits) > 2 else ''})" if len(traits) > 1 else ""
+        n = len(fs)
+        # Kept short (the caveat lives in the tool's note) and free of rsIDs: a roll-up can't be
+        # filtered per-variant, so naming variants here could leak one a holdback is hiding.
+        detail = ("Traits: " + "; ".join(f"{t} ({c})" for t, c in top)
+                  + (f"; … {len(traits) - len(top)} more" if len(traits) > len(top) else "")
+                  + f". {n_variants} variant{'s' if n_variants != 1 else ''}.")
+        out.append(Finding(
+            source="gwas", kind="new_associations", tier="weak", n=n,
+            title=f"{n} new GWAS association{'s' if n != 1 else ''} at variants you carry — {lead}{more}",
+            detail=detail[:400], release=pmid, new_value=str(n),
+            url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else None))
+    return sorted(out, key=lambda f: -f.n)
+
+
+def _rollup_benign(group: list[Finding]) -> Finding:
+    moves: dict[str, int] = {}
+    for f in group:
+        k = f"{f.old_value or 'unclassified'} → {f.new_value or 'unclassified'}"
+        moves[k] = moves.get(k, 0) + 1
+    n = len(group)
+    return Finding(
+        source="clinvar", kind="benign_relabels", tier="info", n=n,
+        title=f"{n} variant{'s' if n != 1 else ''} you carry relabelled within ClinVar's benign range",
+        detail=("; ".join(f"{k} ({c})" for k, c in _top(moves, 5))
+                + ". No change in meaning — nothing here became uncertain, conflicting or pathogenic.")[:700],
+        new_value=str(n))
+
+
+def condense(findings: list[Finding]) -> list[Finding]:
+    """Roll high-volume, low-signal findings up to one line per group. Pure — no I/O.
+
+    Everything that can matter individually passes through untouched: any ClinVar change touching
+    an uncertain, conflicting or pathogenic classification; ClinGen; LitVar; real CPIC changes."""
+    out: list[Finding] = []
+    gwas: list[Finding] = []
+    benign: list[Finding] = []
+    cpic_bumps: list[Finding] = []
+    papers: dict[str, list[Finding]] = {}
+    for f in findings:
+        if f.source == "gwas" and f.kind == "new_association":
+            gwas.append(f)
+        elif (f.source == "clinvar" and f.kind == "reclassified"
+              and _benign_side(f.old_value) and _benign_side(f.new_value)):
+            benign.append(f)
+        elif f.source == "cpic" and f.kind == "guideline_update":   # legacy: a version bump, not a change
+            cpic_bumps.append(f)
+        elif f.source == "pubmed" and f.kind == "new_study" and f.gene:  # legacy: one row per paper
+            papers.setdefault(f.gene, []).append(f)
+        else:
+            out.append(f)
+    out += _rollup_gwas(gwas)
+    if benign:
+        out.append(_rollup_benign(benign))
+    if cpic_bumps:
+        n = len(cpic_bumps)
+        out.append(Finding(
+            source="cpic", kind="release", tier="info", n=n,
+            title=f"CPIC database release — {n} guideline record(s) re-versioned",
+            detail="CPIC re-versions every guideline at each release. Recorded before Locus compared "
+                   "the recommendations themselves, so whether any guidance changed is not known."))
+    for gene, fs in papers.items():
+        n = len(fs)
+        out.append(Finding(
+            source="pubmed", kind="new_studies", tier="info", gene=gene, n=n,
+            title=f"{n} new genetics paper{'s' if n != 1 else ''} on {gene}",
+            detail=("Most recent: " + " | ".join(f.title[:120] for f in fs[:5]))[:600],
+            release=fs[0].release, url=fs[0].url))
+    return out
+
+
+_RAW_TABLE = "watch_findings_raw"
+
+
+def rebuild_changelog(*, dry_run: bool = False) -> dict:
+    """One-off: re-derive the stored changelog under the roll-up rules, losing nothing.
+
+    The first time, every existing row is copied to ``watch_findings_raw`` (the archive — never
+    modified afterwards). The changelog is then rebuilt run by run from that archive with the same
+    ``condense`` a live refresh uses, dropping GWAS associations already reported in an earlier run,
+    and ``association_first_seen`` is seeded from it. Rows written after the archive was taken are
+    already condensed and are kept as they are. Safe to run again. Returns before/after counts."""
+    from . import holdback
+
+    fields = [c for c in load._FINDING_COLS if c != "ts"]
+    with holdback.bypass(), connect(read_only=False) as con:
+        load.ensure_changelog_schema(con)
+        con.execute("BEGIN")
+        try:
+            has_raw = con.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = ?",
+                                  [_RAW_TABLE]).fetchone()[0]
+            if not has_raw:
+                con.execute(f"CREATE TABLE {_RAW_TABLE} AS SELECT * FROM watch_findings")
+            before = con.execute("SELECT count(*) FROM watch_findings").fetchone()[0]
+            cutoff = con.execute(f"SELECT max(ts) FROM {_RAW_TABLE}").fetchone()[0]
+            raw = con.execute(f"SELECT {', '.join(load._FINDING_COLS)} FROM {_RAW_TABLE} ORDER BY ts").fetchall()
+
+            by_run: dict[str, list[Finding]] = {}
+            for ts, *vals in raw:
+                kw = dict(zip(fields, vals, strict=True))
+                kw["n"] = kw["n"] or 1
+                kw["detail"] = kw["detail"] or ""
+                by_run.setdefault(ts, []).append(Finding(**kw))
+
+            rows: list[tuple] = []
+            first_seen: dict[tuple, tuple] = {}   # (rsid, trait) -> (chrom, pos, ts)
+            repeats = 0
+            for ts in sorted(by_run):
+                keep: list[Finding] = []
+                for f in by_run[ts]:
+                    if f.source == "gwas" and f.kind == "new_association":
+                        key = (f.rsid, _gwas_trait(f))
+                        if key in first_seen:
+                            repeats += 1
+                            continue
+                        first_seen[key] = (f.chrom, f.pos, ts)
+                    keep.append(f)
+                rows += [f.row(ts) for f in condense(keep)]
+
+            if cutoff is not None:
+                con.execute("DELETE FROM watch_findings WHERE ts <= ?", [cutoff])
+            load.append_findings(con, rows)
+            if not con.execute("SELECT count(*) FROM association_first_seen").fetchone()[0]:
+                if first_seen:
+                    con.executemany("INSERT INTO association_first_seen VALUES (?,?,?,?,?)",
+                                    [(r, t, c, p, ts) for (r, t), (c, p, ts) in first_seen.items()])
+                try:
+                    load.mark_associations_seen(None, con)   # everything else carried today = baseline
+                except Exception:  # noqa: BLE001 - no associations table yet
+                    pass
+            seeded = con.execute("SELECT count(*) FROM association_first_seen").fetchone()[0]
+            after = con.execute("SELECT count(*) FROM watch_findings").fetchone()[0]
+            by_tier = dict(con.execute("SELECT tier, count(*) FROM watch_findings GROUP BY tier").fetchall())
+            con.execute("ROLLBACK" if dry_run else "COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    result = {"archived": len(raw), "before": before, "after": after, "by_tier": by_tier,
+              "gwas_repeats_dropped": repeats, "associations_tracked": seeded, "dry_run": dry_run}
+    console.print(f"[green]Changelog rebuilt[/]{' (dry-run — nothing written)' if dry_run else ''}: "
+                  f"{before:,} → {after:,} lines ({by_tier}); {len(raw):,} original rows kept in "
+                  f"`{_RAW_TABLE}`; {repeats:,} repeated GWAS rows dropped; "
+                  f"{seeded:,} associations now tracked for first-seen.")
+    return result
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────────────
 ALL_SOURCES = ["clinvar", "pgs", "cpic", "gwas", "pubmed", "litvar", "clingen"]
 
@@ -760,6 +1019,7 @@ def _run(sources: str = "all", *, dry_run: bool = False, force: bool = False) ->
     litvar_new_ids: list[str] = []    # LitVar PMIDs to mark seen (dedup)
     litvar_new_rsids: list[str] = []  # rsIDs now baselined (per-variant seen-set)
     cpic_versions: dict | None = None  # per-guideline versions to persist
+    cpic_content: dict | None = None   # per-guideline recommendation hashes to persist
 
     if "clinvar" in requested:
         chk = check_clinvar(man)
@@ -797,9 +1057,9 @@ def _run(sources: str = "all", *, dry_run: bool = False, force: bool = False) ->
         else:
             console.print(f"CPIC: {len(chk['versions'])} guidelines "
                           f"({'NEW' if chk['changed'] else 'unchanged'})")
-            if chk["changed"]:
-                findings += _cpic_findings(chk)
+            findings += _cpic_findings(chk)  # empty unless versions or content moved
             cpic_versions = chk["versions"]
+            cpic_content = chk.get("content")
             source_updates.append(("cpic", chk["version"], chk["url"], "", chk["changed"]))
 
     if "gwas" in requested:
@@ -811,7 +1071,7 @@ def _run(sources: str = "all", *, dry_run: bool = False, force: bool = False) ->
             state = "NEW" if chk["changed"] else ("unchanged, forced" if force else "unchanged")
             console.print(f"GWAS Catalog: {str(chk['version'])[:32]} ({state})")
             if changed and not dry_run:
-                findings += _reanalyze_gwas()
+                findings += _reanalyze_gwas(ts)
             elif changed and dry_run:
                 findings.append(Finding(
                     source="gwas", kind="update_available", tier="info",
@@ -866,7 +1126,9 @@ def _run(sources: str = "all", *, dry_run: bool = False, force: bool = False) ->
                     new_value=str(chk["version"])[:32]))
             source_updates.append(("clingen", chk["version"], chk["url"], "", chk["changed"]))
 
-    # Rank strongest-first for the printed digest.
+    # Roll the high-volume, low-signal kinds up to one line each, then rank strongest-first.
+    raw_count = len(findings)
+    findings = condense(findings)
     findings.sort(key=lambda f: TIER_ORDER.index(f.tier) if f.tier in TIER_ORDER else len(TIER_ORDER))
     _print_digest(findings, dry_run)
 
@@ -879,6 +1141,8 @@ def _run(sources: str = "all", *, dry_run: bool = False, force: bool = False) ->
         manifest.record(man, name, version=version, url=url, checksum=checksum, changed=changed)
     if cpic_versions is not None:  # persist the per-guideline version map for precise diffs
         man.setdefault("cpic", {})["versions"] = cpic_versions
+    if cpic_content:  # only overwrite when fetched — a failed fetch keeps the last known content
+        man.setdefault("cpic", {})["content"] = cpic_content
     manifest.save(man)
     with connect(read_only=False) as con:
         for name, version, url, checksum, _changed in source_updates:
@@ -897,7 +1161,8 @@ def _run(sources: str = "all", *, dry_run: bool = False, force: bool = False) ->
     report = _write_report(findings, ts)
     if report:
         console.print(f"[green]Wrote changelog[/] → {report}")
-    console.print(f"[green]Refresh complete[/] — {len(findings)} new finding(s).")
+    console.print(f"[green]Refresh complete[/] — {len(findings)} changelog line(s) "
+                  f"covering {raw_count} new finding(s).")
     return findings
 
 

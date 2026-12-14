@@ -102,13 +102,47 @@ export interface WatchFinding {
   new_value: string | null;
   release: string | null;
   url: string | null;
+  n: number;
+}
+export interface ChangelogRun {
+  ts: string;
+  lines: number;
+  items: number;
+  strong: number;
+  moderate: number;
+  weak: number;
+  info: number;
+}
+export interface ChangelogGroup {
+  source: string;
+  kind: string;
+  tier: string;
+  lines: number;
+  items: number;
 }
 export interface WhatsNew {
   total: number;
+  items: number;
+  scope: string;
   since: string | null;
+  run: string | null;
   counts_by_tier: Record<string, number>;
+  groups: ChangelogGroup[];
+  runs: ChangelogRun[];
+  limit: number;
+  offset: number;
+  returned: number;
+  truncated: boolean;
+  next_offset: number | null;
+  showing: string;
   findings: WatchFinding[];
   note: string;
+}
+export interface WhatsNewQuery {
+  run?: string;
+  tier?: string;
+  limit?: number;
+  offset?: number;
 }
 
 export interface TraitResult {
@@ -169,7 +203,14 @@ export const api = {
     get<PgxResult>(`/api/pgx?gene=${encodeURIComponent(gene)}&drug=${encodeURIComponent(drug)}`),
   ancestry: () => get<AncestrySummary>("/api/ancestry"),
   pgs: () => get<PgsResult[]>("/api/pgs"),
-  whatsNew: () => get<WhatsNew>("/api/whats_new"),
+  whatsNew: (q: WhatsNewQuery = {}) => {
+    const p = new URLSearchParams();
+    if (q.run) p.set("run", q.run);
+    if (q.tier) p.set("tier", q.tier);
+    if (q.limit) p.set("limit", String(q.limit));
+    if (q.offset) p.set("offset", String(q.offset));
+    return get<WhatsNew>(`/api/whats_new?${p.toString()}`);
+  },
   traits: () => get<TraitsReport>("/api/traits"),
   secondaryFindings: () => get<VariantPage>("/api/secondary_findings"),
   gwas: (trait: string, rareOnly = true) =>

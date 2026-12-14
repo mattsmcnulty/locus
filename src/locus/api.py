@@ -102,9 +102,11 @@ def bigfive():
 
 
 @app.get("/api/whats_new")
-def whats_new(since: str = "", tier: str = ""):
+def whats_new(since: str = "", tier: str = "", source: str = "", kind: str = "", run: str = "",
+              limit: int = 100, offset: int = 0):
     _guard_db()
-    return queries.whats_new(since=since or None, tier=tier or None)
+    return queries.whats_new(since=since or None, tier=tier or None, limit=limit, offset=offset,
+                             source=source or None, kind=kind or None, run=run or None, runs_limit=104)
 
 
 @app.get("/api/secondary_findings")
